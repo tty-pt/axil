@@ -36,6 +36,11 @@ long long dt, tack = 0;
 SSL_CTX *default_ssl_ctx;
 long long axil_tick;
 int do_cleanup = 1;
+static axil_fd_tick_fn g_axil_fd_tick = NULL;
+static axil_update_fn  g_axil_update  = NULL;
+
+void axil_set_fd_tick(axil_fd_tick_fn fn) { g_axil_fd_tick = fn; }
+void axil_set_update(axil_update_fn fn)   { g_axil_update  = fn; }
 
 char axil_execbuf[BUFSIZ * 64];
 
@@ -1200,7 +1205,9 @@ static inline void descr_proc_reads(void)
 
 		/* Externally-watched fd: dispatch to module hook */
 		if (d->flags & DF_EXTERN) {
-			if (axil_fd_tick)
+			if (g_axil_fd_tick)
+				g_axil_fd_tick(i);
+			else if (axil_fd_tick)
 				axil_fd_tick(i);
 			continue;
 		}
@@ -1553,7 +1560,9 @@ int axil_main(void)
 		axil_tick = timestamp();
 		dt = axil_tick - last;
 
-		if (axil_update)
+		if (g_axil_update)
+			g_axil_update(dt);
+		else if (axil_update)
 			axil_update(dt);
 
 		if (!(axil_srv_flags & AXIL_WAKE))
