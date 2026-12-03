@@ -1,6 +1,4 @@
-## [Unreleased]
-
-## [1.10.0] - 2026-12-02
+## [1.10.0] - 2026-12-02 *(tagged `v20260407`)*
 
 ### Added
 - **Privilege Separation, AF_UNIX Transport & Per-Boot HMAC Accessors (`include/ttypt/axil.h`, `include/ttypt/axil-xy.h`, `src/axil-posix.c`, `src/axil-http.c`, `src/axil-query.c`, `src/axil.c`, `src/libaxil.c`, `snap/usage.txt`, `test.sh`)**:
