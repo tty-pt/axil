@@ -15,7 +15,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
-#include <ttypt/qsys.h>
+#include <ttypt/stele.h>
 
 /* The 7-bit payload length field doubles as a form selector: below 126 it is
  * the length itself, and 126/127 select the 2-/8-byte extended forms. */
@@ -153,6 +153,27 @@ ws_frame_reset(socket_t cfd)
 	memset(&frame_map[cfd], 0, sizeof(struct ws_frame));
 }
 
+static int
+ws_client_wants_binary_proto(socket_t cfd)
+{
+	char proto[256];
+	if (axil_env_get(cfd, proto, sizeof(proto), "HTTP_SEC_WEBSOCKET_PROTOCOL") != 0)
+		return 0;
+	const char *p = proto;
+	while (*p) {
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		const char *start = p;
+		while (*p && *p != ',' && *p != ' ' && *p != '\t')
+			p++;
+		if ((size_t)(p - start) == 6 && strncmp(start, "binary", 6) == 0)
+			return 1;
+		while (*p && *p != ',')
+			p++;
+	}
+	return 0;
+}
+
 int
 ws_init(socket_t cfd, char *ws_key) {
 #ifdef _WIN32
@@ -160,15 +181,11 @@ ws_init(socket_t cfd, char *ws_key) {
 #else
 	fprintf(stderr, "ws_init %d %s\n", cfd, ws_key);
 #endif
-	static char common_resp[]
-		= "HTTP/1.1 101 Switching Protocols\r\n"
-		"Upgrade: websocket\r\n"
-		"Connection: upgrade\r\n"
-		"Sec-Websocket-Protocol: binary\r\n"
-		"Sec-Websocket-Accept: 00000000000000000000000000000\r\n\r\n";
 	unsigned char hash[EVP_MAX_MD_SIZE];
 	EVP_MD_CTX *mdctx;
 	unsigned int hash_len;
+	char accept[32];
+	char resp[256];
 
 	mdctx = EVP_MD_CTX_new();
 	EVP_DigestInit_ex(mdctx, EVP_sha1(), NULL);
@@ -178,9 +195,19 @@ ws_init(socket_t cfd, char *ws_key) {
 	EVP_DigestFinal_ex(mdctx, hash, &hash_len);
 	EVP_MD_CTX_free(mdctx);
 
-	b64_ntop(hash, SHA_DIGEST_LENGTH, common_resp + 129, 29);
-	memcpy(common_resp + 129 + 28, "\r\n\r\n", 5);
-	io[cfd].lower_write(cfd, common_resp, 129 + 28 + 4, 0);
+	b64_ntop(hash, SHA_DIGEST_LENGTH, accept, sizeof(accept));
+	int rlen = snprintf(resp, sizeof(resp),
+		"HTTP/1.1 101 Switching Protocols\r\n"
+		"Upgrade: websocket\r\n"
+		"Connection: upgrade\r\n"
+		"%s"
+		"Sec-Websocket-Accept: %s\r\n\r\n",
+		ws_client_wants_binary_proto(cfd)
+			? "Sec-Websocket-Protocol: binary\r\n" : "",
+		accept);
+	if (rlen <= 0 || (size_t)rlen >= sizeof(resp))
+		return -1;
+	io[cfd].lower_write(cfd, resp, (io_size_t)rlen, 0);
 	ws_frame_reset(cfd);
 	ws_flags[cfd] = WS_BINARY | WS_FIN;
 	return 0;

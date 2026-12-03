@@ -1,13 +1,18 @@
-Usage: ./bin/axil [-Adr?] [-C PATH] [-k CERT] [-K PATH] [-p PORT] [-s PORT] [-B BYTES] [-m MODS]
+Usage: ./bin/axil [-Adlr?] [-C PATH] [-u USER] [-U PATH] [-k CERT] [-K PATH] [-p PORT] [-s PORT] [-B BYTES] [-D PREFIX] [-P PREFIX=TARGET] [-m MODS]
     Options:
-        -p PORT   specify HTTP server port
-        -s PORT   specify HTTPS server port (POSIX)
-        -C PATH   change directory to PATH before starting up
-        -K PATH   load SSL certificate mappings from file (POSIX)
-        -k CERT   add single SSL certificate mapping domain:cert:key
-        -B BYTES  maximum POST body size in bytes (default: 10485760)
-        -m MODS   colon-separated list of module paths to load
-        -A        auto-authenticate all WebSocket connections
-        -d        don't detach
-        -r        root multiplex mode
-        -?        display this message.
+        -p PORT              specify HTTP server port
+        -s PORT              specify HTTPS server port (POSIX)
+        -C PATH              change directory to PATH before starting up
+        -u USER              drop privileges permanently to USER after bind (POSIX)
+        -U PATH              listen on AF_UNIX socket PATH instead of HTTP TCP (POSIX)
+        -K PATH              load SSL certificate mappings from file (POSIX)
+        -k CERT              add single SSL certificate mapping domain:cert:key
+        -B BYTES             maximum POST body size in bytes (default: 10485760)
+        -D PREFIX            deny URL prefix with 403 Forbidden (repeatable)
+        -P PREFIX=TARGET     reverse-proxy URL prefix to host:port or unix:/path (repeatable)
+        -m MODS              colon-separated list of module paths to load
+        -A                   auto-authenticate all WebSocket connections
+        -d                   don't detach
+        -l                   bind listening sockets to 127.0.0.1 only
+        -r                   root multiplex mode
+        -?                   display this message.

@@ -101,7 +101,7 @@
 #include <unistd.h>
 #include <signal.h>
 
-#include <ttypt/qsys.h>
+#include <ttypt/stele.h>
 #include <ttypt/corm.h>
 #include <ttypt/xy.h>
 
@@ -120,6 +120,7 @@ typedef int socket_t;
 #endif
 
 XY_DEF(int, on_axil_post_chroot, void);
+XY_DEF(int, on_axil_post_bind, void);
 XY_DEF(int, on_axil_exit, int, i);
 XY_DEF(int, on_axil_update, unsigned long long, dt);
 XY_DEF(int, on_axil_vim, socket_t, fd, int, argc, char **, argv);
@@ -137,7 +138,7 @@ void exit_all(int i) {
 	// close databases here
 	on_axil_exit(i);
 
-	qsys_closelog();
+	stl_closelog();
 #ifndef _WIN32
 	sync();
 #endif
@@ -153,52 +154,112 @@ void exit_all(int i) {
 static void
 segv_fault(int sig) {
 	signal(sig, SIG_DFL);
-	qsys_syslog(QLOG_ERR, "fatal signal %d -- dumping core", sig);
-	qsys_closelog();
+	stl_syslog(STL_LOG_ERR, "fatal signal %d -- dumping core", sig);
+	stl_closelog();
 	raise(sig);
 	_exit(128 + sig);
 }
 
 void
 usage(char *prog) {
-	fprintf(stderr, "Usage: %s [-Adr?] [-C PATH] [-k CERT] [-K PATH] [-p PORT] [-s PORT] [-B BYTES] [-m MODS]\n", prog);
+	fprintf(stderr, "Usage: %s [-Adlr?] [-C PATH] [-u USER] [-U PATH] [-k CERT] [-K PATH] [-p PORT] [-s PORT] [-B BYTES] [-D PREFIX] [-P PREFIX=TARGET] [-m MODS]\n", prog);
 	fprintf(stderr, "    Options:\n");
-	fprintf(stderr, "        -p PORT   specify HTTP server port\n");
-	fprintf(stderr, "        -s PORT   specify HTTPS server port (POSIX)\n");
-	fprintf(stderr, "        -C PATH   change directory to PATH before starting up\n");
-	fprintf(stderr, "        -K PATH   load SSL certificate mappings from file (POSIX)\n");
-	fprintf(stderr, "        -k CERT   add single SSL certificate mapping domain:cert:key\n");
-	fprintf(stderr, "        -B BYTES  maximum POST body size in bytes (default: 10485760)\n");
-	fprintf(stderr, "        -m MODS   colon-separated list of module paths to load\n");
-	fprintf(stderr, "        -A        auto-authenticate all WebSocket connections\n");
-	fprintf(stderr, "        -d        don't detach\n");
-	fprintf(stderr, "        -r        root multiplex mode\n");
-	fprintf(stderr, "        -?        display this message.\n");
+	fprintf(stderr, "        -p PORT              specify HTTP server port\n");
+	fprintf(stderr, "        -s PORT              specify HTTPS server port (POSIX)\n");
+	fprintf(stderr, "        -C PATH              change directory to PATH before starting up\n");
+	fprintf(stderr, "        -u USER              drop privileges permanently to USER after bind (POSIX)\n");
+	fprintf(stderr, "        -U PATH              listen on AF_UNIX socket PATH instead of HTTP TCP (POSIX)\n");
+	fprintf(stderr, "        -K PATH              load SSL certificate mappings from file (POSIX)\n");
+	fprintf(stderr, "        -k CERT              add single SSL certificate mapping domain:cert:key\n");
+	fprintf(stderr, "        -B BYTES             maximum POST body size in bytes (default: 10485760)\n");
+	fprintf(stderr, "        -D PREFIX            deny URL prefix with 403 Forbidden (repeatable)\n");
+	fprintf(stderr, "        -P PREFIX=TARGET     reverse-proxy URL prefix to host:port or unix:/path (repeatable)\n");
+	fprintf(stderr, "        -m MODS              colon-separated list of module paths to load\n");
+	fprintf(stderr, "        -A                   auto-authenticate all WebSocket connections\n");
+	fprintf(stderr, "        -d                   don't detach\n");
+	fprintf(stderr, "        -l                   bind listening sockets to 127.0.0.1 only\n");
+	fprintf(stderr, "        -r                   root multiplex mode\n");
+	fprintf(stderr, "        -?                   display this message.\n");
+}
+
+static int
+parse_proxy_arg(const char *arg)
+{
+	const char *eq = strchr(arg, '=');
+	if (!eq || eq == arg || !eq[1])
+		return -1;
+
+	char prefix[256];
+	size_t plen = (size_t)(eq - arg);
+	if (plen >= sizeof(prefix))
+		return -1;
+	memcpy(prefix, arg, plen);
+	prefix[plen] = '\0';
+
+	if (strncmp(eq + 1, "unix:", 5) == 0) {
+		if (!eq[6])
+			return -1;
+		return axil_proxy_prefix(prefix, eq + 1, 0);
+	}
+
+	const char *colon = strrchr(eq + 1, ':');
+	if (!colon || colon == eq + 1 || !colon[1])
+		return -1;
+
+	char host[128];
+	size_t hlen = (size_t)(colon - (eq + 1));
+	if (hlen >= sizeof(host))
+		return -1;
+	memcpy(host, eq + 1, hlen);
+	host[hlen] = '\0';
+
+	char *end = NULL;
+	unsigned long port = strtoul(colon + 1, &end, 10);
+	if (!end || *end != '\0' || port == 0 || port > 65535UL)
+		return -1;
+
+	return axil_proxy_prefix(prefix, host, (unsigned short)port);
 }
 
 int
-main(int argc, char *argv[])
+axil_cli(int argc, char *argv[])
 {
-	register char c;
+	register int c;
 	char *mods = NULL;
 
-	qsys_openlog("axil");
+	optind = 1;
+	stl_openlog("axil");
 
 	axil_config.flags |= AXIL_DETACH;
 
-	while ((c = getopt(argc, argv, "?AdK:k:C:rp:s:B:m:"))
+	while ((c = getopt(argc, argv, "?AdlrK:k:C:u:U:p:s:B:D:P:m:"))
 			!= -1) switch (c)
 	{
 		case 'A': axil_config.flags |= AXIL_AUTOAUTH; break;
 		case 'd': axil_config.flags &= ~AXIL_DETACH; break;
+		case 'l': axil_config.flags |= AXIL_LOOPBACK; break;
 		case 'p': axil_config.port = atoi(optarg); break;
 		case 'C': axil_config.chroot = optarg; break;
+		case 'u': axil_config.user = optarg; break;
+		case 'U': axil_config.unix_sock = optarg; break;
 		case 'K':
 		case 'k': break;
 		case 'r': axil_config.flags |= AXIL_ROOT; break;
 		case 's': axil_config.ssl_port = atoi(optarg);
 			  break;
 		case 'B': axil_config.max_body_size = (size_t)strtoull(optarg, NULL, 10); break;
+		case 'D':
+			  if (axil_deny_prefix(optarg) != 0) {
+				  fprintf(stderr, "Invalid -D deny prefix: %s\n", optarg);
+				  return 1;
+			  }
+			  break;
+		case 'P':
+			  if (parse_proxy_arg(optarg) != 0) {
+				  fprintf(stderr, "Invalid -P proxy spec (expected /prefix=host:port or /prefix=unix:/path): %s\n", optarg);
+				  return 1;
+			  }
+			  break;
 		case 'm': mods = optarg; break;
 		default:
 			  usage(*argv);
@@ -208,7 +269,7 @@ main(int argc, char *argv[])
 	optind = 1;
 
 #ifndef _WIN32
-	while ((c = getopt(argc, argv, "?AdK:k:C:rp:s:B:m:"))
+	while ((c = getopt(argc, argv, "?AdlrK:k:C:u:U:p:s:B:D:P:m:"))
 			!= -1)
 	{
 		switch (c) {
@@ -239,6 +300,7 @@ main(int argc, char *argv[])
 	axil_register("POST", do_POST, CF_NOAUTH | CF_NOTRIM);
 	axil_register("PUT", do_PUT, CF_NOAUTH | CF_NOTRIM);
 	axil_register("DELETE", do_DELETE, CF_NOAUTH | CF_NOTRIM);
+	axil_register("OPTIONS", do_OPTIONS, CF_NOAUTH | CF_NOTRIM);
 
 	xy_init();
 
@@ -259,6 +321,14 @@ main(int argc, char *argv[])
 
 	return 0;
 }
+
+#ifndef AXIL_NO_MAIN
+int
+main(int argc, char *argv[])
+{
+	return axil_cli(argc, argv);
+}
+#endif
 
 static int find_cookie_val(const char *cookie, const char *name, char *out, size_t out_len) {
 	if (!cookie || !name || !out || out_len == 0) return -1;
@@ -325,6 +395,11 @@ char *axil_auth_check(socket_t fd) {
 int axil_post_chroot(void)
 {
 	return on_axil_post_chroot();
+}
+
+void axil_post_bind(void)
+{
+	on_axil_post_bind();
 }
 
 void

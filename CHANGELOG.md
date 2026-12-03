@@ -1,3 +1,101 @@
+## [Unreleased]
+
+## [1.10.0] - 2026-12-02
+
+### Added
+- **Privilege Separation, AF_UNIX Transport & Per-Boot HMAC Accessors (`include/ttypt/axil.h`, `include/ttypt/axil-xy.h`, `src/axil-posix.c`, `src/axil-http.c`, `src/axil-query.c`, `src/axil.c`, `src/libaxil.c`, `snap/usage.txt`, `test.sh`)**:
+  - Added `-u USER` permanent post-bind privilege drop (`axil_config.user`), `-U PATH` `AF_UNIX` listener (`axil_config.unix_sock`, `DF_UNIX`), `unix:/path` reverse-proxy target support in `axil_proxy_prefix()` / `-P`, kernel-verified `axil_peer_cred()` for `AF_UNIX` clients, and the `on_axil_post_bind` Xylem hook (`5566090`).
+  - Added `axil_privsep_key(unsigned char out[32])` (per-boot 32-byte HMAC key readable only inside `on_axil_post_chroot()` while `geteuid() == 0` and cleansed before `setuid()`) and `axil_drop_ids(uid_t *uid, gid_t *gid)` for jailed worker modules (`6995e34`).
+
+### Fixed
+- **NPM Header Mirror (`npm/include/`)**:
+  - Populated `npm/include/` from canonical `include/` to match `npm/package.json` `files`.
+
+## [1.9.1] - 2026-12-02
+### Changed
+- **OpenBSD Wildcard Dependency Packaging**:
+  - Repackaged with wildcard OpenBSD `@depend` specifications (`libstele-*`, `libcorm-*`, `libxylem-*`) via `tty-pt/ci` so downstream OpenBSD packages resolve `libcorm 2.5.2+` and `libxylem 1.9.2+` cleanly without exact-version pin conflicts.
+
+## [1.9.0] - 2026-12-01
+### Added
+- **Mobile Static Libraries (`android-lib` + `ios-lib`) (`.github/workflows/ci.yml`)**:
+  - Enabled Android (`arm64-v8a`, `x86_64`) and iOS (`arm64` device/simulator + `libaxil.xcframework.zip`) static library packaging and publishing (`899e360`, `70ca0db`).
+- **Runtime `stele:ws_*` Capability Registration (`htdocs/axil-cap.js`, `npm/dist/axil-cap.js`)**:
+  - Registered `stele:ws_*` main-thread and worker-thread capability handlers directly via `libstele`'s runtime handler hooks (`registerSteleMainHandler` / `registerSteleWorkerHandler`), decoupling `axil` WebSocket transport from Layer-0 `libstele` (`838768f`).
+- **Embedded Server & Mobile (Android / iOS) Support (`src/`, `include/ttypt/axil.h`, `Makefile`)**:
+  - Added loopback bind, ephemeral port writeback, `axil_post_bind`, and `axil_stop` for embedded usage (`2a4ffee`).
+  - Added `OPTIONS` method, `axil_deny_prefix`, and `axil_proxy_prefix` routing (`4a0d5d7`).
+  - Added Android/iOS POSIX backend rules, mobile UTF-8 slugify fallback (`12b4abb`), and iOS SDK guards for `chroot`/`daemon`/`fork` + unused telnet/pty header removal (`47aff61`).
+- **Cross-Platform Service Definitions (`Makefile`, `services/`)**:
+  - Added systemd (`services/systemd/axil.service`), OpenBSD `rc.d` (`services/rc.d/axil`), FreeBSD/NetBSD/DragonFly `rc.d` (`services/freebsd/axil`), OpenRC (`services/openrc/axil`), macOS `launchd` (`services/launchd/pt.tty.axil.plist`), and Windows (`services/windows/axil.xml`, `services/windows/install-service.ps1`) service definitions with an `install-services` Makefile target (`3c37fc6`, `f9105b5`).
+- **Native WebSocket Host Declarations (`include/ttypt/axil-ws.h`)**:
+  - Added `#elif defined(AXIL_WS_NATIVE)` function declarations (`ws_connect`, `ws_send`, `ws_send_channel`, `ws_status`, `ws_close`, `term_write`) so native builds can link host implementations instead of falling back to no-op inline stubs (`9721195`).
+
+### Changed
+- **Delegated JSON Escaping to `<ttypt/iso_json.h>` (`src/axil-encode.c`)**:
+  - Delegated `axil_json_escape()` to `libstele`'s header-only `iso_json_escape()` (`bde2793`).
+- **Portable `libstele/mk` Build Modernization (`Makefile`, `Doxyfile`, `.github/workflows/ci.yml`)**:
+  - Migrated to `include ttypt/include.mk` via Make search paths, dropped legacy `../mk` fallback, adopted `CFLAGS-LIB`/`CFLAGS-BIN`, eliminated duplicate `$(shell)`/`!=` forks, and aligned `Doxyfile` and CI build dependencies with `libstele` (`30acf4e`, `8eef4e1`, `a4b9899`, `a55d0d5`, `53d3a1b`, `32de8d6`).
+- **Modularized `libaxil` Source Split (`src/`, `Makefile`, `objects-set.mk`)**:
+  - Split `src/libaxil.c` into dedicated compilation units: `src/axil-http.c` (HTTP request/response and routing), `src/axil-query.c` (environment, query, and header helpers), and `src/axil-tls.c` (OpenSSL/TLS lifecycle), coordinated through `src/axil-internal.h` (`09db345`).
+- **Standardized npm Metadata (`npm/package.json`, `npm/README.md`)**:
+  - Standardized author, `BSD-2-Clause` license, and npm `README.md` documentation (`bfb12c9`).
+
+### Removed
+- **Redundant Browser Bridge Files (`htdocs/`)**:
+  - Removed duplicate `htdocs/axil-bridge.js` and `htdocs/axil-ws-cap.js`, consolidating browser WebSocket/WASM capability transport on `htdocs/axil-cap.js` (`09db345`).
+
+### Fixed
+- **Large Static & Deferred Response Connection Closing (`src/axil-http.c`, `src/libaxil.c`, `test.sh`)**:
+  - Deferred `DF_TO_CLOSE` across `static_write()`'s read loop so large static responses cannot close mid-transfer when `remaining_len` transiently drains to 0, stopping reads if `d->fd` closes (`eac57c9`).
+  - Cleared `DF_TO_CLOSE` and set `DF_DEFERRED` before header writes in `axil_respond_defer()`, guarded `axil_write_remaining()` against closing while `DF_DEFERRED` is active, and added a 32 MiB paced-reader regression test (`eac57c9`).
+- **HTTP Deferred Response Framing (`src/libaxil.c` / `src/axil-http.c`)**:
+  - Drained incoming bytes on `DF_DEFERRED` descriptors to detect client disconnects without dispatching overlapping requests, and defaulted `Connection: close` in `axil_respond_defer()` (`26e0aaf`).
+
+## [1.8.4] - 2026-11-16
+
+### Fixed
+- **Xylem Module Resolution Priority (`npm/dist/index.js`)**:
+  - Updated `resolveModulePath()` to prioritize `libaxil-<shortName>` and `@tty-pt/axil-<shortName>` over base `@tty-pt/<shortName>` packages so `-m hyle` / `-m axil-hyle` and `-m auth` / `-m axil-auth` resolve to `libaxil-hyle` and `libaxil-auth` rather than `libhyle`.
+
+## [1.8.3] - 2026-11-16
+
+### Fixed
+- **Dynamic Directory Autoindex Buffer & `Content-Length` Framing (`src/libaxil.c`)**:
+  - Replaced the fixed 8 KB stack buffer in `request_handle_autoindex()` with a dynamically growing heap buffer (`calloc`/`realloc`) so directories with many entries never silently drop trailing links.
+  - Fixed the 2-byte `Content-Length` overcount (`body_len += 24` instead of `26` for `"</pre><hr></body></html>"`) that caused HTTP clients to hang waiting for 2 unreceived bytes on autoindex responses.
+- **OpenBSD Packaging Dependencies (`.github/workflows/ci.yml`)**:
+  - Added `libstele` to `deps_openbsd` (`libstele,libcorm,libxylem`) and rebuilt OpenBSD package against `libxylem` `1.8.1` and `libstele` `1.7.1`.
+
+## [1.8.2] - 2026-11-16
+
+### Changed
+- **Arch Linux (`pacman`) Packaging (`.github/workflows/ci.yml`)**:
+  - Added `pacman` to `publish_to` and `libstele` to `deps_pacman` (`libstele,libcorm,libxylem`, omitting `openssl` to avoid container partial-upgrade `libssl.so.3` mismatches) so `axil` publishes across all 7 OS targets (`deb`, `apk`, `rpm`, `pacman`, `brew`, `openbsd`, `winget`).
+
+## [1.8.1] - 2026-11-15
+
+### Added
+- **N-API Daemon Host & CLI Wrapper (`src/axil.c`, `npm/native/`, `npm/bin/axil.js`, `npm/dist/`)**:
+  - Extracted reusable `axil_cli(int argc, char *argv[])` entry point in `src/axil.c` (with `optind = 1` reset and `#ifndef AXIL_NO_MAIN` guard on `main()`), preserving weak default hooks in `libaxil.so` while allowing both `bin/axil` and the Node-API addon to embed the full CLI and strong `axil_*` host callbacks.
+  - Added Node-API native addon (`npm/native/axil_napi.c`, `npm/native/LIBS`) exposing `cli(args)`, `statusText`, `urlEncode`, `urlDecode`, `jsonEscape`, and `slugify`, loaded via `@tty-pt/stele` with `RTLD_NOW | RTLD_GLOBAL` so dynamically loaded Xylem modules (`xy_load`) resolve `libaxil`, `libxylem`, `libcorm`, `libstele`, and `struct xy_ctx xy`.
+  - Added CLI executable wrapper (`npm/bin/axil.js`) and Xylem module resolver (`resolveModulePath`, `normalizeCliArgs`, `runCli` in `npm/dist/index.js`) that resolves `-m <mod>` across installed `@tty-pt/*` `prebuilds/<platform>-<arch>/` directories and spawns detached background daemons cleanly before V8/native thread pools initialize.
+- **Per-Descriptor Event Loop Tick Hook (`include/ttypt/axil.h`, `include/ttypt/axil-xy.h`, `src/axil.c`, `src/libaxil.c`)**:
+  - Added `axil_fd_tick(socket_t fd)` / `on_axil_fd_tick` hook dispatched per active descriptor during event loop ticks.
+
+## [1.8.0] - 2026-11-14
+
+### Added
+- **NPM Package `@tty-pt/axil` & Web HAL Capability Modules (`npm/dist/`, `htdocs/axil-cap.js`, `htdocs/axil-ws-cap.js`, `npm/tests/axil.test.mjs`)**:
+  - Packaged `AxilClient` with standardized Web HAL capability bridges (`createAxilBridge`, `htdocs/axil-cap.js`, `htdocs/axil-ws-cap.js`), TypeScript declarations (`bridge.d.ts`, `index.d.ts`), and Node.js test suite (`npm/tests/axil.test.mjs`).
+
+### Fixed
+- **TLS (`src/`)**: enable automatic DH parameters and the P-521 curve, retry automatically, and unify the SNI callbacks.
+
+### Changed
+- **Libstele Substrate Integration**:
+  - Replaced legacy references with libstele `stl_*` interfaces across POSIX, server, and test harness code.
+
 ## [1.7.0]
 
 - **Canonical Browser WebSocket Bridge (`htdocs/axil-bridge.js`)**:

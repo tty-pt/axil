@@ -6,19 +6,12 @@
 #include "axil-internal.h"
 
 #include <arpa/inet.h>
-#include <arpa/telnet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <grp.h>
 #include <pwd.h>
-#if defined(__APPLE__) || defined(__OpenBSD__) || defined(__FreeBSD__) ||      \
-        defined(__NetBSD__)
-#include <util.h>
-#else
-#include <pty.h>
-#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,8 +23,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* Explicit declarations for functions hidden by _XOPEN_SOURCE */
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define AXIL_IOS 1
+#else
+#define AXIL_IOS 0
+#endif
+
+/* Explicit declarations for functions hidden by _XOPEN_SOURCE */
+#if defined(__APPLE__) && !AXIL_IOS
 int chroot(const char *);
 int daemon(int, int);
 int setgroups(int, const gid_t *);
@@ -50,7 +52,9 @@ int initgroups(const char *, gid_t); /* OpenBSD uses gid_t */
 #define ECHOCTL 0
 #endif
 
-#include "../include/ttypt/qsys.h"
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
+#include <ttypt/stele.h>
 #include "../include/ttypt/corm.h"
 
 static char *statics_mmap;
@@ -63,6 +67,17 @@ static char *cache_mmap;
 static size_t cache_len = 0;
 
 static struct passwd axil_pw;
+static int axil_is_chrooted = 0;
+
+#if !AXIL_IOS
+static int axil_drop_ready = 0;
+static uid_t axil_drop_uid = 0;
+static gid_t axil_drop_gid = 0;
+static gid_t axil_drop_groups[64];
+static int axil_drop_ngroups = 0;
+static unsigned char axil_privsep_secret[32];
+static int axil_privsep_secret_ready = 0;
+#endif
 
 #define ENV_CAP 0xFF
 
@@ -98,9 +113,9 @@ static void axil_pw_free(struct passwd *target)
 static void axil_pw_copy(struct passwd *target, struct passwd *origin)
 {
 	*target = *origin;
-	target->pw_name = strdup(origin->pw_name);
-	target->pw_shell = strdup(origin->pw_shell);
-	target->pw_dir = strdup(origin->pw_dir);
+	target->pw_name = origin->pw_name ? strdup(origin->pw_name) : NULL;
+	target->pw_shell = origin->pw_shell ? strdup(origin->pw_shell) : NULL;
+	target->pw_dir = origin->pw_dir ? strdup(origin->pw_dir) : NULL;
 	target->pw_passwd = NULL;
 }
 
@@ -147,18 +162,83 @@ static void axil_platform_init_pre_bind(void)
 {
 	char euname[BUFSIZ] = "root";
 	int euid = 0;
+	struct passwd *pw = getpwuid(geteuid());
 
-	strncpy(euname, getpwuid(geteuid())->pw_name, sizeof(euname));
-	axil_pw_copy(&axil_pw, getpwnam(euname));
+	if (pw && pw->pw_name) {
+		strncpy(euname, pw->pw_name, sizeof(euname) - 1);
+		euname[sizeof(euname) - 1] = '\0';
+	}
+	axil_pw_free(&axil_pw);
+	memset(&axil_pw, 0, sizeof(axil_pw));
+	pw = getpwnam(euname);
+	if (pw)
+		axil_pw_copy(&axil_pw, pw);
 
+#if !AXIL_IOS
+	/* Resolve -u USER and its supplementary groups BEFORE chroot() so the
+	 * chroot does not need /etc/passwd or /etc/group entries for the daemon user. */
+	axil_drop_ready = 0;
+	if (axil_config.user && axil_config.user[0]) {
+		struct passwd *tpw = getpwnam(axil_config.user);
+		if (!tpw) {
+			fprintf(stderr, "axil: unknown user '%s'\n", axil_config.user);
+			exit(1);
+		}
+		if (geteuid() != 0 && geteuid() != tpw->pw_uid) {
+			fprintf(stderr, "axil: -u %s requires root (current euid=%u)\n",
+			        axil_config.user, (unsigned)geteuid());
+			exit(1);
+		}
+		axil_drop_uid = tpw->pw_uid;
+		axil_drop_gid = tpw->pw_gid;
+		axil_drop_ngroups = 0;
+#ifdef __APPLE__
+		int mac_groups[64];
+		int ng = 64;
+		if (getgrouplist(tpw->pw_name, (int)tpw->pw_gid, mac_groups, &ng) >= 0 && ng > 0) {
+			if (ng > 64) ng = 64;
+			for (int gi = 0; gi < ng; gi++)
+				axil_drop_groups[gi] = (gid_t)mac_groups[gi];
+			axil_drop_ngroups = ng;
+		}
+#else
+		int ng = 64;
+		if (getgrouplist(tpw->pw_name, tpw->pw_gid, axil_drop_groups, &ng) >= 0 && ng > 0) {
+			axil_drop_ngroups = ng > 64 ? 64 : ng;
+		}
+#endif
+		if (axil_drop_ngroups <= 0) {
+			axil_drop_groups[0] = axil_drop_gid;
+			axil_drop_ngroups = 1;
+		}
+		axil_pw_free(&axil_pw);
+		memset(&axil_pw, 0, sizeof(axil_pw));
+		axil_pw_copy(&axil_pw, tpw);
+		axil_drop_ready = 1;
+	}
+	axil_privsep_secret_ready = 0;
+	if (geteuid() == 0 && axil_drop_ready) {
+		if (RAND_bytes(axil_privsep_secret,
+		               (int)sizeof(axil_privsep_secret)) != 1) {
+			fprintf(stderr, "axil: failed to generate privsep key\n");
+			exit(1);
+		}
+		axil_privsep_secret_ready = 1;
+	}
+#endif
+
+	axil_is_chrooted = 0;
 	euid = geteuid();
 	if (euid && !axil_config.chroot)
 		axil_config.chroot = ".";
 	if (!axil_config.chroot) {
 		WARN("Running from cwd\n");
+#if !AXIL_IOS
 	} else if (!geteuid()) {
 		CBUG(chroot(axil_config.chroot), "chroot\n");
 		CBUG(chdir("/"), "chdir\n");
+		axil_is_chrooted = 1;
+#endif
 	} else
 		CBUG(chdir(axil_config.chroot), "axil_main chdir2\n");
 
@@ -169,10 +249,91 @@ static void axil_platform_init_pre_bind(void)
 	cache_len = axil_mmap(&cache_mmap, "./cache.allow");
 }
 
+void axil_privsep_key_wipe(void)
+{
+#if !AXIL_IOS
+	OPENSSL_cleanse(axil_privsep_secret, sizeof(axil_privsep_secret));
+	axil_privsep_secret_ready = 0;
+#endif
+}
+
+int axil_privsep_key(unsigned char out[32])
+{
+#if AXIL_IOS
+	(void)out;
+	return -1;
+#else
+	if (!out || geteuid() != 0 || !axil_privsep_secret_ready)
+		return -1;
+	memcpy(out, axil_privsep_secret, sizeof(axil_privsep_secret));
+	return 0;
+#endif
+}
+
+int axil_drop_ids(uid_t *uid, gid_t *gid)
+{
+#if AXIL_IOS
+	(void)uid;
+	(void)gid;
+	return -1;
+#else
+	if (!axil_drop_ready)
+		return -1;
+	if (uid)
+		*uid = axil_drop_uid;
+	if (gid)
+		*gid = axil_drop_gid;
+	return 0;
+#endif
+}
+
 static void axil_platform_init_post_bind(void)
 {
+#if !AXIL_IOS
+	axil_privsep_key_wipe();
+	if (axil_drop_ready) {
+		if (geteuid() == 0) {
+			CBUG(setgroups((size_t)axil_drop_ngroups, axil_drop_groups), "setgroups\n");
+			CBUG(setgid(axil_drop_gid), "setgid\n");
+			CBUG(setuid(axil_drop_uid), "setuid\n");
+		}
+		if (geteuid() != axil_drop_uid || getegid() != axil_drop_gid) {
+			fprintf(stderr, "axil: privilege drop to '%s' failed\n",
+			        axil_config.user ? axil_config.user : "?");
+			exit(1);
+		}
+	}
 	if ((axil_srv_flags & AXIL_DETACH) && daemon(1, 1) != 0)
 		exit(EXIT_SUCCESS);
+#endif
+}
+
+int axil_peer_cred(socket_t fd, uid_t *uid, gid_t *gid)
+{
+	if (!FD_VALID(fd) || !(descr_map[fd].flags & DF_UNIX))
+		return -1;
+#if defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__APPLE__)
+	uid_t u = (uid_t)-1;
+	gid_t g = (gid_t)-1;
+	if (getpeereid(fd, &u, &g) != 0)
+		return -1;
+	if (uid) *uid = u;
+	if (gid) *gid = g;
+	return 0;
+#elif defined(__linux__) && defined(SO_PEERCRED)
+	struct ucred cr;
+	socklen_t len = sizeof(cr);
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) != 0 ||
+	    len != sizeof(cr))
+		return -1;
+	if (uid) *uid = cr.uid;
+	if (gid) *gid = cr.gid;
+	return 0;
+#else
+	(void)uid;
+	(void)gid;
+	return -1;
+#endif
 }
 
 static void axil_platform_cleanup_descr(struct descr *d)
@@ -193,8 +354,9 @@ static void axil_platform_auth_try(socket_t fd)
 static void axil_platform_env_prep(socket_t fd)
 {
 	struct descr *d = &descr_map[fd];
-	axil_env_put(fd, "DOCUMENT_ROOT", geteuid() ? axil_config.chroot : "");
-	axil_env_put(fd, "HOME", d->pw.pw_dir);
+	axil_env_put(fd, "DOCUMENT_ROOT",
+	             axil_is_chrooted ? "" : (axil_config.chroot ? axil_config.chroot : ""));
+	axil_env_put(fd, "HOME", d->pw.pw_dir ? d->pw.pw_dir : "");
 }
 
 static char *static_mapping_resolve(
@@ -214,7 +376,7 @@ static char *static_mapping_resolve(
 	*glob = '\0';
 	len = snprintf(root_spec, sizeof(root_spec), "./%s", start);
 	if (len < 0 || (size_t)len >= sizeof(root_spec) ||
-	    !qsys_realpath(root_spec, root))
+	    !stl_realpath(root_spec, root))
 	{
 		*glob = saved;
 		return NULL;
@@ -223,7 +385,7 @@ static char *static_mapping_resolve(
 	        candidate, sizeof(candidate), "./%s/%s", start, path + offset);
 	*glob = saved;
 	if (len < 0 || (size_t)len >= sizeof(candidate) ||
-	    !qsys_realpath(candidate, resolved) || strlen(resolved) >= output_len)
+	    !stl_realpath(candidate, resolved) || strlen(resolved) >= output_len)
 		return NULL;
 	strcpy(output, resolved);
 
@@ -401,6 +563,7 @@ int axil_auth(socket_t fd, char *username)
 	return 0;
 }
 
+#if !AXIL_IOS
 static struct passwd *drop_priviledges(socket_t fd)
 {
 	struct descr *d = &descr_map[fd];
@@ -442,9 +605,15 @@ static struct passwd *drop_priviledges(socket_t fd)
 
 	return pw;
 }
+#endif
 
 static inline int popen2(socket_t cfd, char *const args[])
 {
+#if AXIL_IOS
+	(void)cfd;
+	(void)args;
+	return -1;
+#else
 	struct descr *d = &descr_map[cfd];
 	pid_t p = -1;
 	int pipe_stdin[2], pipe_stdout[2], pipe_stderr[2];
@@ -477,6 +646,7 @@ static inline int popen2(socket_t cfd, char *const args[])
 	close(pipe_stdout[1]);
 	close(pipe_stderr[1]);
 	return p;
+#endif
 }
 
 static inline ssize_t cb_proc(socket_t fd, int pfd, cmd_cb_t callback)

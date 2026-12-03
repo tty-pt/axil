@@ -1,11 +1,17 @@
 #include <ctype.h>
 #include <errno.h>
+#if !defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 28)
+#if !(defined(__APPLE__) && defined(__MACH__))
 #include <iconv.h>
+#define AXIL_HAVE_ICONV 1
+#endif
+#endif
 #include <locale.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
+#include <ttypt/iso_json.h>
 #include "../include/ttypt/axil.h"
 
 static int hex_digit_value(int ch)
@@ -73,36 +79,11 @@ size_t axil_url_decode(const char *src, size_t src_len,
 
 int axil_json_escape(const char *in, char *out, size_t outlen)
 {
-	size_t j = 0;
-
-	for (size_t i = 0; in[i] && j + 2 < outlen; i++) {
-		unsigned char c = (unsigned char)in[i];
-
-		if (c == '"' || c == '\\') {
-			out[j++] = '\\';
-			out[j++] = c;
-		} else if (c == '\n') {
-			out[j++] = '\\';
-			out[j++] = 'n';
-		} else if (c == '\r') {
-			out[j++] = '\\';
-			out[j++] = 'r';
-		} else if (c == '\t') {
-			out[j++] = '\\';
-			out[j++] = 't';
-		} else if (c < 0x20) {
-			if (j + 6 >= outlen)
-				break;
-			j += snprintf(out + j, outlen - j, "\\u%04x", c);
-		} else {
-			out[j++] = c;
-		}
-	}
-
-	out[j] = '\0';
+	iso_json_escape(in, out, outlen);
 	return 0;
 }
 
+#ifdef AXIL_HAVE_ICONV
 static iconv_t slug_cd = (iconv_t)-1;
 static int slug_ready;
 
@@ -121,6 +102,36 @@ static void slug_init(void)
 	}
 	slug_cd = iconv_open("ASCII//TRANSLIT", "UTF-8");
 }
+#else
+static size_t slug_utf8_latin1_ascii(const char *src, size_t src_len,
+                                     char *dst, size_t dst_cap)
+{
+	/* Latin-1 supplement U+00C0..U+00FF (UTF-8 0xC3 0x80..0xBF) folded to ASCII */
+	static const char latin1_map[65] =
+		"aaaaaaaceeeeiiiidnooooo ouuuuyts"
+		"aaaaaaaceeeeiiiidnooooo ouuuuy y";
+	size_t si = 0, di = 0;
+
+	while (si < src_len && di < dst_cap) {
+		unsigned char c = (unsigned char)src[si];
+		if (c < 0x80) {
+			dst[di++] = (char)c;
+			si++;
+		} else if (c == 0xC3 && si + 1 < src_len) {
+			unsigned char c2 = (unsigned char)src[si + 1];
+			if (c2 >= 0x80 && c2 <= 0xBF) {
+				char m = latin1_map[c2 - 0x80];
+				if (m != ' ')
+					dst[di++] = m;
+			}
+			si += 2;
+		} else {
+			si++;
+		}
+	}
+	return di;
+}
+#endif
 
 int axil_slugify(const char *title, size_t title_len,
                 char *result, size_t result_len)
@@ -128,22 +139,19 @@ int axil_slugify(const char *title, size_t title_len,
 	size_t written;
 	char *r_ptr = result;
 	char *w_ptr = result;
-	char *in;
-	char *out;
-	size_t in_len;
-	size_t out_len;
 	size_t i;
 
 	if (!title || !result || result_len == 0)
 		return -1;
 
+#ifdef AXIL_HAVE_ICONV
 	slug_init();
 
 	if (slug_cd != (iconv_t)-1) {
-		in = (char *)title;
-		in_len = title_len;
-		out = result;
-		out_len = result_len - 1;
+		char *in = (char *)title;
+		size_t in_len = title_len;
+		char *out = result;
+		size_t out_len = result_len - 1;
 
 		while (in_len > 0 && out_len > 0) {
 			size_t res =
@@ -163,6 +171,9 @@ int axil_slugify(const char *title, size_t title_len,
 		memcpy(result, title, to_copy);
 		written = to_copy;
 	}
+#else
+	written = slug_utf8_latin1_ascii(title, title_len, result, result_len - 1);
+#endif
 
 	for (i = 0; i < written; i++) {
 		char c = r_ptr[i];

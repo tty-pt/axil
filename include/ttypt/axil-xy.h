@@ -32,6 +32,9 @@ typedef int socket_t;
  *  Zero implementors is a safe no-op; a second fire (a host that does not
  *  chroot has nothing to do) is the implementor's own to ignore. */
 XY_DECL(int, on_axil_post_chroot, void);
+/** @brief Hook fired once after listening sockets are bound and privileges dropped,
+ *  immediately before the event loop begins. */
+XY_DECL(int, on_axil_post_bind, void);
 /** @brief Hook fired as the server is about to exit (i = exit code). */
 XY_DECL(int, on_axil_exit, int, i);
 /** @brief Hook fired each event-loop update (dt = millisecond delta). */

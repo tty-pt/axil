@@ -235,6 +235,72 @@ route_unknown_methods(socket_t fd, char *body)
 	return route_respond(fd, last_options[0] ? last_options : "none");
 }
 
+static int
+route_cors_options(socket_t fd, char *body)
+{
+	(void)body;
+	axil_header_set(fd, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+	axil_header_set(fd, "Content-Length", "0");
+	axil_header_set(fd, "Connection", "close");
+	axil_respond(fd, 204, "");
+	return 0;
+}
+
+static int
+route_xff(socket_t fd, char *body)
+{
+	char xff[ENV_VALUE_LEN] = { 0 };
+	(void)body;
+	if (axil_header_get(fd, "X-Forwarded-For", xff, sizeof(xff)) < 0)
+		return route_respond(fd, "none");
+	return route_respond(fd, xff);
+}
+
+static int
+route_bin_len(socket_t fd, char *body)
+{
+	char clen[32] = { 0 };
+	char resp[128];
+	size_t declared, i, nuls = 0;
+
+	axil_env_get(fd, clen, sizeof(clen), "HTTP_CONTENT_LENGTH");
+	declared = strtoul(clen, NULL, 10);
+	if (body) {
+		for (i = 0; i < declared; i++)
+			if (body[i] == '\0')
+				nuls++;
+	}
+	snprintf(resp, sizeof(resp), "declared=%lu nuls=%lu",
+	         (unsigned long)declared, (unsigned long)nuls);
+	return route_respond(fd, resp);
+}
+
+static int
+route_big(socket_t fd, char *body)
+{
+	static char big[131073];
+	(void)body;
+	if (!big[0]) {
+		memset(big, 'Z', sizeof(big) - 1);
+		big[sizeof(big) - 1] = '\0';
+	}
+	return route_respond(fd, big);
+}
+
+static int
+route_admin_secret(socket_t fd, char *body)
+{
+	(void)body;
+	return route_respond(fd, "LEAKED");
+}
+
+static int
+route_admin2(socket_t fd, char *body)
+{
+	(void)body;
+	return route_respond(fd, "ok-admin2");
+}
+
 /* T6 (change 5 + P1-7): serves a known file through both public static-file
  * entry points, so truncated bodies and HEAD handling are both observable.
  * Set with -f; test.sh points it at a fixture with a known size. */
@@ -608,10 +674,11 @@ int
 main(int argc, char *argv[])
 {
 	int opt;
+	int use_do_options = 0;
 
 	axil_config.flags = 0;
 
-	while ((opt = getopt(argc, argv, "p:f:B")) != -1) {
+	while ((opt = getopt(argc, argv, "p:f:BOl")) != -1) {
 		switch (opt) {
 		case 'p':
 			axil_config.port = (unsigned)atoi(optarg);
@@ -622,8 +689,14 @@ main(int argc, char *argv[])
 		case 'B':
 			/* S6.5 descriptor bounds self-check; see fd_bounds_selfcheck(). */
 			return fd_bounds_selfcheck();
+		case 'O':
+			use_do_options = 1;
+			break;
+		case 'l':
+			axil_config.flags |= AXIL_LOOPBACK;
+			break;
 		default:
-			fprintf(stderr, "usage: %s -p <port> [-f <file>] [-B]\n", argv[0]);
+			fprintf(stderr, "usage: %s -p <port> [-f <file>] [-B] [-O] [-l]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -651,11 +724,17 @@ main(int argc, char *argv[])
 	axil_register_handler("DELETE:/echo-body", route_echo_body);
 	axil_register_handler("POST:/echo-size", route_echo_size);
 	axil_register_handler("GET:/unknown-methods", route_unknown_methods);
+	axil_register_handler("OPTIONS:/api/cors", route_cors_options);
+	axil_register_handler("GET:/api/xff", route_xff);
+	axil_register_handler("POST:/api/bin-len", route_bin_len);
+	axil_register_handler("GET:/api/big", route_big);
+	axil_register_handler("GET:/api/admin/secret", route_admin_secret);
+	axil_register_handler("GET:/admin2", route_admin2);
 	axil_register("GET", do_GET, CF_NOAUTH | CF_NOTRIM);
 	axil_register("POST", do_POST, CF_NOAUTH | CF_NOTRIM);
 	axil_register("PUT", do_PUT, CF_NOAUTH | CF_NOTRIM);
 	axil_register("DELETE", do_DELETE, CF_NOAUTH | CF_NOTRIM);
-	axil_register("OPTIONS", route_options, CF_NOAUTH | CF_NOTRIM);
+	axil_register("OPTIONS", use_do_options ? do_OPTIONS : route_options, CF_NOAUTH | CF_NOTRIM);
 
 #if defined(SIGPIPE)
 	signal(SIGPIPE, SIG_IGN);

@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# OpenRC service script for axil
+
+name="axil"
+description="Axil HTTP/WebSocket Server"
+
+command="@PREFIX@/bin/axil"
+command_args="-p 8080"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+
+depend() {
+	need net
+	after firewall
+}

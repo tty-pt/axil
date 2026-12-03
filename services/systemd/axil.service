@@ -1,0 +1,15 @@
+[Unit]
+Description=Axil HTTP Server Daemon
+After=network.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@PREFIX@/bin/axil -d -p 8080
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

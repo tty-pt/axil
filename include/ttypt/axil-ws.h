@@ -42,6 +42,13 @@ void ws_close(void);
 
 __attribute__((import_module("tty"), import_name("term_write")))
 void term_write(const char *buf, size_t len);
+#elif defined(AXIL_WS_NATIVE)
+void ws_connect(const char *url, size_t len);
+void ws_send(const void *buf, size_t len);
+void ws_send_channel(uint8_t channel, const void *buf, size_t len);
+int  ws_status(void);
+void ws_close(void);
+void term_write(const char *buf, size_t len);
 #else
 static inline void ws_connect(const char *url, size_t len) { (void)url; (void)len; }
 static inline void ws_send(const void *buf, size_t len) { (void)buf; (void)len; }

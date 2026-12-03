@@ -1,4 +1,4 @@
-@INCLUDE = ../mk/Doxyfile
+@INCLUDE = ../libstele/mk/Doxyfile
 PROJECT_NAME           = "axil"
 INPUT                  = include/ include/ttypt/
 EXCLUDE                = src/libndc.c src/ws.c

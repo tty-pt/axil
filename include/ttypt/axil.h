@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <ttypt/qsys.h>
+#include <ttypt/stele.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -77,6 +77,8 @@ enum descr_flags {
 	 *  refuse a descriptor carrying this flag. Set only by AXIL_AUTOAUTH, so it
 	 *  cannot survive descriptor reuse. */
 	DF_AUTH_AUTO = 4096,
+	/** Connection accepted on an AF_UNIX listening socket (POSIX-only). */
+	DF_UNIX = 8192,
 };
 
 /** Server configuration flags. */
@@ -93,6 +95,8 @@ enum axil_srv_flags {
 	AXIL_DETACH = 16,
 	/** Auto-authenticate all WebSocket connections (dev/testing only). */
 	AXIL_AUTOAUTH = 32,
+	/** Bind listening sockets to 127.0.0.1 instead of INADDR_ANY. */
+	AXIL_LOOPBACK = 64,
 };
 
 /** Request flags used internally. */
@@ -105,6 +109,8 @@ enum axil_req_flags {
 	AXIL_DELETE = 4,
 	/** Request is HEAD. */
 	AXIL_HEAD = 8,
+	/** Request is OPTIONS. */
+	AXIL_OPTIONS = 16,
 };
 
 /** HTTP handler callback signature.
@@ -124,7 +130,8 @@ typedef socket_t axil_ws_upstream_t(socket_t client_fd);
 /** Global server configuration.
  *
  * Fields include chroot path (POSIX-only), server flags, HTTP/HTTPS ports,
- * and an optional fallback handler.
+ * an optional fallback handler, post-bind privilege-drop user, and optional
+ * AF_UNIX listening socket path.
  */
 struct axil_config {
 	char * chroot;
@@ -133,6 +140,8 @@ struct axil_config {
 	unsigned ssl_port;
 	axil_handler_t *default_handler;
 	size_t max_body_size; /* 0 = use AXIL_DEFAULT_MAX_BODY_SIZE (10 MB) */
+	char * user;      /* POSIX: drop privileges to this user after bind (-u) */
+	char * unix_sock; /* POSIX: bind AF_UNIX socket instead of TCP HTTP (-U) */
 };
 
 typedef void axil_cb_t(socket_t fd, int argc, char *argv[]);
@@ -160,6 +169,8 @@ extern struct axil_config axil_config;
 void axil_register(char *name, axil_cb_t *cb, int flags);
 /** Run the main server loop (blocks). */
 int axil_main(void);
+/** Signal a running axil_main() loop to exit cleanly (thread- and signal-safe). */
+void axil_stop(void);
 /** Register an HTTP handler for a path (exact match or pattern).
  *  Patterns support :param syntax (e.g., "/items/:id" or "/a/:type/:id"),
  *  terminal catch-alls via * (e.g., "/items/" followed by "*"), and optional trailing slash
@@ -176,6 +187,19 @@ void axil_register_handler(char *path, axil_handler_t handler);
  *  table is full.
  */
 int axil_register_fallback_handler(axil_handler_t handler);
+
+/** Register a URL path prefix to deny with 403 Forbidden (exact segment or prefix match).
+ *  Deny rules are evaluated before reverse-proxy routes, static files, and handlers.
+ *  Returns 0 on success, -1 on invalid input or when the deny table is full.
+ */
+int axil_deny_prefix(const char *prefix);
+
+/** Register an HTTP reverse-proxy route forwarding requests under prefix to host:port
+ *  or an AF_UNIX upstream ("unix:/path/to/sock" with port == 0 on POSIX).
+ *  Matches on exact path segment boundaries (longest matching prefix wins).
+ *  Returns 0 on success, -1 on invalid input or when the proxy table is full.
+ */
+int axil_proxy_prefix(const char *prefix, const char *host, unsigned short port);
 
 /** Register a websocket handler for a path.
  *  When a websocket request arrives for this path, the handler is called
@@ -235,6 +259,9 @@ int axil_ws_printf(socket_t fd, const char *fmt, ...);
  *  forwards it to the composable `on_axil_post_chroot` XY hook (axil-xy.h);
  *  a host that does not define this symbol simply never fires it. */
 extern int axil_post_chroot(void) WEAK;
+/** Called once after listening sockets are bound (and ephemeral port populated
+ *  in axil_config.port) and before the event loop begins. */
+extern void axil_post_bind(void) WEAK;
 /** Periodic update hook. */
 extern void axil_update(unsigned long long dt) WEAK;
 /** Called when a command is not found. */
@@ -285,7 +312,7 @@ int axil_writef(socket_t fd, const char *fmt, ...);
 /** Broadcast a message to all connected descriptors. */
 void axil_wall(const char *msg);
 
-axil_cb_t do_GET, do_POST, do_PUT, do_DELETE, do_HEAD;
+axil_cb_t do_GET, do_POST, do_PUT, do_DELETE, do_HEAD, do_OPTIONS;
 
 /** Get descriptor flags. */
 int axil_flags(socket_t fd);
@@ -431,6 +458,21 @@ void axil_fd_unwatch(socket_t fd);
 /** Reset the cleanup flag in a forked child process (POSIX-only).
  *  Must be called immediately after fork() in the child. */
 void axil_fork_child_reset(void);
+
+/** Query kernel-verified peer credentials on an AF_UNIX client socket (POSIX-only).
+ *  Returns 0 on success and stores peer uid/gid when non-NULL; returns -1 if
+ *  fd is invalid, not an AF_UNIX socket, or peer credentials are unavailable. */
+int axil_peer_cred(socket_t fd, uid_t *uid, gid_t *gid);
+
+/** Copy the 32-byte per-boot privsep HMAC key (POSIX-only).
+ *  Generated before chroot() when running as root with -u USER, readable ONLY
+ *  while geteuid() == 0 (i.e. inside on_axil_post_chroot()), and cleansed from
+ *  memory before setuid() drops privileges. Returns 0 on success, -1 otherwise. */
+int axil_privsep_key(unsigned char out[32]);
+
+/** Retrieve the resolved privilege-drop uid/gid from -u USER (POSIX-only).
+ *  Returns 0 if -u was configured and resolved before chroot(), -1 otherwise. */
+int axil_drop_ids(uid_t *uid, gid_t *gid);
 
 /** Send a raw TELNET command sequence over fd (POSIX-only). */
 static inline void

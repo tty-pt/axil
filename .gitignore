@@ -10,3 +10,4 @@
 /compile_commands.json
 /man
 /node_modules
+!services/rc.d/

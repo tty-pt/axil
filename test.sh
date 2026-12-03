@@ -1258,3 +1258,270 @@ if command -v openssl >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
 else
 	echo "Skipping TLS tests: openssl or curl not found" >&2
 fi
+
+if command -v curl >/dev/null 2>&1; then
+	up_port=$(free_port $((port + 50)))
+	edge_port=$(free_port $((port + 51)))
+	edge_ssl_port=$(free_port $((port + 52)))
+	dead_port=$(free_port $((port + 59)))
+	px_dir=$(mktemp -d)
+	note_dir "$px_dir"
+
+	$testroutes -p "$up_port" -O -l >/dev/null 2>&1 &
+	up_pid=$!
+	note_server "$up_pid"
+
+	if ! wait_for_port_tcp "$up_port"; then
+		echo "upstream test-routes failed to listen on $up_port" >&2
+		exit 1
+	fi
+
+	# -l must bind strictly to 127.0.0.1, never 0.0.0.0 / *
+	if command -v ss >/dev/null 2>&1; then
+		bind_line=$(ss -ltn 2>/dev/null | grep ":$up_port[[:space:]]" || true)
+		echo "$bind_line" | grep -F "127.0.0.1:$up_port" >/dev/null 2>&1 || {
+			echo "Test FAILED! -l did not bind to 127.0.0.1:$up_port ($bind_line)" >&2
+			exit 1
+		}
+		echo "$bind_line" | grep -E "(0\.0\.0\.0|\*):$up_port" >/dev/null 2>&1 && {
+			echo "Test FAILED! -l bound wildcard address ($bind_line)" >&2
+			exit 1
+		}
+	fi
+
+	# Direct OPTIONS handler via do_OPTIONS
+	opt_hdr=$(curl -sS -i -X OPTIONS --max-time 2 "http://127.0.0.1:$up_port/api/cors" | tr -d '\r')
+	echo "$opt_hdr" | grep -F "204" >/dev/null 2>&1 || {
+		echo "Test FAILED! direct OPTIONS /api/cors expected 204: $opt_hdr" >&2
+		exit 1
+	}
+	echo "$opt_hdr" | grep -F "Access-Control-Allow-Methods: GET, POST, OPTIONS" >/dev/null 2>&1 || {
+		echo "Test FAILED! direct OPTIONS missing CORS header: $opt_hdr" >&2
+		exit 1
+	}
+
+	# Front-end axil with -l, -D, -P, and optional TLS -s
+	tls_args=""
+	if command -v openssl >/dev/null 2>&1; then
+		openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+			-keyout "$px_dir/key.pem" -out "$px_dir/cert.pem" -days 1 >/dev/null 2>&1
+		printf "localhost:%s:%s\n" "$px_dir/cert.pem" "$px_dir/key.pem" >"$px_dir/certs.txt"
+		tls_args="-s $edge_ssl_port -K $px_dir/certs.txt"
+	fi
+
+	# shellcheck disable=SC2086
+	$axil -d -l -p "$edge_port" $tls_args \
+		-D /admin \
+		-D /api/admin \
+		-P "/api/=127.0.0.1:$up_port" \
+		-P "/admin2=127.0.0.1:$up_port" \
+		-P "/down/=127.0.0.1:$dead_port" \
+		>/dev/null 2>&1 &
+	edge_pid=$!
+	note_server "$edge_pid"
+
+	if ! wait_for_port_tcp "$edge_port"; then
+		echo "edge axil failed to listen on $edge_port" >&2
+		exit 1
+	fi
+
+	# -D /admin denies exact, slash, subpath, percent-encoded, and double-slash variants
+	for p in "/admin" "/admin/" "/admin/user" "/%61dmin/user" "//admin/user" "/api/admin" "/api/admin/secret" "/api//admin/secret"; do
+		st=$(curl -sS -o /dev/null -w '%{http_code}' --path-as-is --max-time 2 "http://127.0.0.1:$edge_port$p")
+		[ "$st" = "403" ] || {
+			echo "Test FAILED! -D expected 403 for $p, got $st" >&2
+			exit 1
+		}
+	done
+
+	# Non-matching sibling prefix /admin2 is allowed and proxied
+	adm2=$(curl -sS --max-time 2 "http://127.0.0.1:$edge_port/admin2")
+	[ "$adm2" = "ok-admin2" ] || {
+		echo "Test FAILED! /admin2 expected ok-admin2, got '$adm2'" >&2
+		exit 1
+	}
+
+	# Proxied OPTIONS passes through to upstream
+	popt=$(curl -sS -i -X OPTIONS --max-time 2 "http://127.0.0.1:$edge_port/api/cors" | tr -d '\r')
+	echo "$popt" | grep -F "204" >/dev/null 2>&1 || {
+		echo "Test FAILED! proxied OPTIONS expected 204: $popt" >&2
+		exit 1
+	}
+
+	# Proxied GET overwrites spoofed X-Forwarded-For with real peer IP
+	xff=$(curl -sS -H "X-Forwarded-For: 1.2.3.4" --max-time 2 "http://127.0.0.1:$edge_port/api/xff")
+	[ "$xff" = "127.0.0.1" ] || {
+		echo "Test FAILED! proxied X-Forwarded-For expected 127.0.0.1, got '$xff'" >&2
+		exit 1
+	}
+
+	# Proxied binary POST with embedded NUL bytes preserves exact Content-Length
+	printf 'ab\0cd\0ef\0gh' >"$px_dir/bin.dat"
+	bin_out=$(curl -sS -X POST --data-binary "@$px_dir/bin.dat" --max-time 2 "http://127.0.0.1:$edge_port/api/bin-len")
+	[ "$bin_out" = "declared=11 nuls=3" ] || {
+		echo "Test FAILED! proxied binary POST expected 'declared=11 nuls=3', got '$bin_out'" >&2
+		exit 1
+	}
+
+	# Unreachable upstream returns 502 Bad Gateway
+	st502=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$edge_port/down/ping")
+	[ "$st502" = "502" ] || {
+		echo "Test FAILED! dead proxy upstream expected 502, got $st502" >&2
+		exit 1
+	}
+
+	# Large 128 KiB proxied response over HTTP and TLS drains cleanly without truncation
+	big_len=$(curl -sS --max-time 5 "http://127.0.0.1:$edge_port/api/big" | wc -c | tr -d ' ')
+	[ "$big_len" = "131072" ] || {
+		echo "Test FAILED! proxied HTTP /api/big expected 131072 bytes, got $big_len" >&2
+		exit 1
+	}
+	if [ -n "$tls_args" ]; then
+		big_tls_len=$(curl -k -sS --max-time 5 "https://127.0.0.1:$edge_ssl_port/api/big" | wc -c | tr -d ' ')
+		[ "$big_tls_len" = "131072" ] || {
+			echo "Test FAILED! proxied TLS /api/big expected 131072 bytes, got $big_tls_len" >&2
+			exit 1
+		}
+	fi
+
+	echo "PASS loopback (-l), OPTIONS, deny (-D), and reverse-proxy (-P) HTTP+TLS"
+	kill "$edge_pid" "$up_pid" >/dev/null 2>&1 || true
+fi
+
+# Large static file transfer with a paced reader: exercises static_write()
+# queuing bytes into d->remaining and draining back to 0 mid-file. Previously
+# DF_TO_CLOSE was already armed from request_handle(), causing axil_write_remaining()
+# to close the socket mid-transfer and truncate large static downloads.
+if command -v python3 >/dev/null 2>&1; then
+	ls_dir=$(mktemp -d)
+	note_dir "$ls_dir"
+	mkdir -p "$ls_dir/htdocs"
+	printf 'htdocs /*.bin\n' >"$ls_dir/serve.allow"
+	dd if=/dev/zero of="$ls_dir/htdocs/big.bin" bs=1048576 count=32 >/dev/null 2>&1
+	ls_port=$(free_port $((port + 70)))
+	$axil -d -C "$ls_dir" -p "$ls_port" >/dev/null 2>&1 &
+	ls_pid=$!
+	note_server "$ls_pid"
+
+	if wait_for_port_tcp "$ls_port"; then
+		python3 - "$ls_port" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+expected = 32 * 1024 * 1024
+for run in range(1, 4):
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(b"GET /big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    hdr = b""
+    while b"\r\n\r\n" not in hdr:
+        c = s.recv(4096)
+        if not c:
+            break
+        hdr += c
+    assert b"\r\n\r\n" in hdr, f"run {run}: missing response headers"
+    _, rest = hdr.split(b"\r\n\r\n", 1)
+    total = len(rest)
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        total += len(c)
+        if total < 2 * 1024 * 1024:
+            time.sleep(0.0005)
+    s.close()
+    assert total == expected, f"run {run}: truncated static file ({total} != {expected})"
+PY
+		echo "PASS static-large-file (32 MiB paced transfer intact across 3 runs)"
+	else
+		echo "Test FAILED! large-static axil failed to listen on $ls_port" >&2
+		exit 1
+	fi
+	kill "$ls_pid" >/dev/null 2>&1 || true
+fi
+
+# AF_UNIX listener (-U), AF_UNIX reverse-proxy (-P PREFIX=unix:/path), and -u USER
+if command -v curl >/dev/null 2>&1; then
+	ux_dir=$(mktemp -d)
+	note_dir "$ux_dir"
+	mkdir -p "$ux_dir/htdocs"
+	printf 'hello-unix\n' >"$ux_dir/htdocs/ping.txt"
+	printf 'htdocs /*.txt\n' >"$ux_dir/serve.allow"
+	ux_sock="$ux_dir/up.sock"
+
+	$axil -d -C "$ux_dir" -U "$ux_sock" >/dev/null 2>&1 &
+	ux_up_pid=$!
+	note_server "$ux_up_pid"
+
+	tries=50
+	while [ $tries -gt 0 ] && [ ! -S "$ux_sock" ]; do
+		tries=$((tries - 1))
+		sleep 0.05
+	done
+	[ -S "$ux_sock" ] || {
+		echo "Test FAILED! axil -U did not create socket $ux_sock" >&2
+		exit 1
+	}
+
+	# Socket mode must be 0660 (no world access)
+	ux_mode=$(stat -c '%a' "$ux_sock" 2>/dev/null || stat -f '%Lp' "$ux_sock" 2>/dev/null)
+	[ "$ux_mode" = "660" ] || {
+		echo "Test FAILED! axil -U expected mode 660, got '$ux_mode'" >&2
+		exit 1
+	}
+
+	# Direct HTTP over AF_UNIX
+	ux_direct=$(curl -sS --unix-socket "$ux_sock" --max-time 2 "http://localhost/ping.txt")
+	[ "$ux_direct" = "hello-unix" ] || {
+		echo "Test FAILED! direct AF_UNIX GET expected 'hello-unix', got '$ux_direct'" >&2
+		exit 1
+	}
+
+	# Reverse-proxy over AF_UNIX (-P /ping.txt=unix:<sock>) + -D /secret + -u <current_user>
+	ux_edge_port=$(free_port $((port + 75)))
+	ux_edge_dir=$(mktemp -d)
+	note_dir "$ux_edge_dir"
+	mkdir -p "$ux_edge_dir/htdocs"
+	me_user=$(id -un)
+	$axil -d -C "$ux_edge_dir" -p "$ux_edge_port" -u "$me_user" \
+		-D /secret -P "/ping.txt=unix:$ux_sock" >/dev/null 2>&1 &
+	ux_edge_pid=$!
+	note_server "$ux_edge_pid"
+
+	wait_for_port_tcp "$ux_edge_port" || {
+		echo "Test FAILED! axil -P unix: edge failed to listen on $ux_edge_port" >&2
+		exit 1
+	}
+
+	# Denied prefix returns 403
+	ux_403=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$ux_edge_port/secret")
+	[ "$ux_403" = "403" ] || {
+		echo "Test FAILED! unix proxy deny expected 403, got $ux_403" >&2
+		exit 1
+	}
+
+	# Proxied GET over AF_UNIX succeeds
+	ux_proxied=$(curl -sS --max-time 2 "http://127.0.0.1:$ux_edge_port/ping.txt")
+	[ "$ux_proxied" = "hello-unix" ] || {
+		echo "Test FAILED! AF_UNIX proxy expected 'hello-unix', got '$ux_proxied'" >&2
+		exit 1
+	}
+
+	# Clean SIGTERM unlinks the AF_UNIX socket
+	kill -TERM "$ux_up_pid" >/dev/null 2>&1 || true
+	wait "$ux_up_pid" >/dev/null 2>&1 || true
+	[ ! -e "$ux_sock" ] || {
+		echo "Test FAILED! axil -U did not unlink socket $ux_sock on exit" >&2
+		exit 1
+	}
+	kill "$ux_edge_pid" >/dev/null 2>&1 || true
+
+	# Unknown -u user must fail closed
+	if $axil -d -C "$ux_edge_dir" -p "$(free_port $((port + 77)))" \
+		-u "__axil_no_such_user_999__" >/dev/null 2>&1; then
+		echo "Test FAILED! axil -u unknown user unexpectedly succeeded" >&2
+		exit 1
+	fi
+
+	echo "PASS AF_UNIX listener (-U), unix: reverse-proxy (-P), and -u USER"
+fi
+
+
