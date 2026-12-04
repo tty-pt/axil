@@ -208,6 +208,29 @@ proxy_skip_header(const char *env_key)
 	       strcmp(env_key, "HTTP_X_FORWARDED_PROTO") == 0;
 }
 
+static axil_handler_t *axil_match_pattern(
+        const char *path_with_method, const char *document_uri, socket_t fd);
+
+static int
+has_local_handler(const char *method, const char *document_uri, int req_flags)
+{
+	char path_with_method[16384];
+	snprintf(path_with_method, sizeof(path_with_method), "%s:%s",
+	         method, document_uri);
+	if (corm_get(hdlr_hd, path_with_method) ||
+	    corm_get(hdlr_hd, document_uri))
+		return 1;
+	if (req_flags & AXIL_HEAD) {
+		char get_path[16384];
+		snprintf(get_path, sizeof(get_path), "GET:%s", document_uri);
+		if (corm_get(hdlr_hd, get_path) ||
+		    axil_match_pattern(get_path, document_uri, INVALID_SOCKET))
+			return 1;
+	}
+	return axil_match_pattern(path_with_method, document_uri,
+	                          INVALID_SOCKET) != NULL;
+}
+
 static int
 request_handle_proxy(socket_t fd, const char *method, const char *raw_target,
                      const char *document_uri, const char *body,
@@ -229,6 +252,9 @@ request_handle_proxy(socket_t fd, const char *method, const char *raw_target,
 		}
 	}
 	if (!best)
+		return 0;
+
+	if (has_local_handler(method, document_uri, req_flags))
 		return 0;
 
 	struct descr *d = &descr_map[fd];
@@ -1182,7 +1208,8 @@ static axil_handler_t *axil_match_pattern(
 	if (!best_handler)
 		return NULL;
 
-	pattern_commit_params(fd, &best_match);
+	if (fd != INVALID_SOCKET)
+		pattern_commit_params(fd, &best_match);
 	return best_handler;
 }
 
