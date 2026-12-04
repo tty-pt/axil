@@ -1,6 +1,6 @@
 {
   "name": "@tty-pt/axil",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "type": "module",
   "description": "Universal Node.js and Browser client and N-API daemon host for axil network transport and persistent socket multiplexing",
   "main": "dist/index.js",

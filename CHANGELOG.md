@@ -1,3 +1,15 @@
+## [1.11.0] - 2026-12-04
+
+### Added
+- **Embedded Event Loop Hooks (`include/ttypt/axil.h`, `npm/include/ttypt/axil.h`, `src/libaxil.c`)**:
+  - Exposed `axil_set_fd_tick()` and `axil_set_update()` so embedded `libaxil` hosts can register per-poll tick and update callbacks without modifying `bin/axil` (`82d28e4`, `0ddd31a`).
+
+### Fixed
+- **Async HTTP Body Staging & Non-Blocking TLS (`src/libaxil.c`, `src/axil-tls.c`, `src/axil-internal.h`, `test-split.py`, `test.sh`)**:
+  - Staged incoming HTTP request bodies asynchronously via `select()` and handled non-blocking OpenSSL `SSL_ERROR_WANT_READ` / `SSL_ERROR_WANT_WRITE` (`EAGAIN`) cleanly (`fe7f4d8`).
+- **Local Route Precedence Over Proxy Prefixes (`src/axil-http.c`)**:
+  - Ensured explicit local HTTP handlers take precedence over registered reverse-proxy prefixes (`af1cba7`).
+
 ## [1.10.0] - 2026-12-02 *(tagged `v20260407`)*
 
 ### Added
