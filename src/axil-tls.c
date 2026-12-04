@@ -65,16 +65,67 @@ int ssl_accept(socket_t fd)
 io_ssize_t
 axil_ssl_low_read(socket_t fd, void *to, io_size_t len, int flags UNUSED)
 {
-	return SSL_read(descr_map[fd].cSSL, to, len);
+	struct descr *d = &descr_map[fd];
+	if (!d->cSSL) {
+		errno = EBADF;
+		return -1;
+	}
+	int ret = SSL_read(d->cSSL, to, (int)len);
+	if (ret > 0)
+		return ret;
+	int ssl_err = SSL_get_error(d->cSSL, ret);
+	if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+		errno = EAGAIN;
+		return -1;
+	}
+	if (ssl_err == SSL_ERROR_ZERO_RETURN)
+		return 0;
+	if (ssl_err == SSL_ERROR_SYSCALL) {
+		if (ret == 0)
+			return 0;
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+			errno = EAGAIN;
+			return -1;
+		}
+		if (errno == 0)
+			errno = EIO;
+		return -1;
+	}
+	errno = EIO;
+	return -1;
 }
 
 io_ssize_t
 axil_ssl_lower_write(socket_t fd, void *from, io_size_t len, int flags UNUSED)
 {
 	struct descr *d = &descr_map[fd];
-	if (!d->cSSL)
+	if (!d->cSSL) {
+		errno = EBADF;
 		return -1;
-	return SSL_write(d->cSSL, from, len);
+	}
+	int ret = SSL_write(d->cSSL, from, (int)len);
+	if (ret > 0)
+		return ret;
+	int ssl_err = SSL_get_error(d->cSSL, ret);
+	if (ssl_err == SSL_ERROR_WANT_WRITE || ssl_err == SSL_ERROR_WANT_READ) {
+		errno = EAGAIN;
+		return -1;
+	}
+	if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+		errno = EPIPE;
+		return -1;
+	}
+	if (ssl_err == SSL_ERROR_SYSCALL) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+			errno = EAGAIN;
+			return -1;
+		}
+		if (errno == 0)
+			errno = EIO;
+		return -1;
+	}
+	errno = EIO;
+	return -1;
 }
 
 static int axil_sni(SSL *ssl, int *ad UNUSED, void *arg UNUSED)
@@ -133,7 +184,9 @@ SSL_CTX *axil_ctx_new(char *crt, char *key)
 	     "set_min_proto_version\n");
 
 	SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_CIPHER_SERVER_PREFERENCE);
-	SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+	SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY |
+	                      SSL_MODE_ENABLE_PARTIAL_WRITE |
+	                      SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
 	CBUG(!SSL_CTX_set_cipher_list(
 	             ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!MD5:!RC4"),

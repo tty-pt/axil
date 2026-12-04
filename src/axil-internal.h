@@ -133,6 +133,7 @@ struct descr {
 	size_t total;
 	unsigned char *head;
 	size_t head_len, head_cap;
+	size_t req_head_end, req_want;
 #ifndef _WIN32
 	struct winsize wsz;
 	struct termios tty;

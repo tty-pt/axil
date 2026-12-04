@@ -585,6 +585,27 @@ if wait_for_port_tcp "$route_port"; then
 				exit 1
 				;;
 			esac
+
+			# WAN-RTT multi-chunk POST (300 KiB across 4 x 80ms pauses = 320ms total).
+			# Previously buffer_post_body() spun inline for 10ms max and closed the fd.
+			wan_stalled=$(python3 ./test-split.py --slow-body "$route_port" \
+				/echo-size 300000 0.08 0.08 4 2>&1)
+			case "$wan_stalled" in
+			*"declared=300000 strlen=300000 tail=ok"*) ;;
+			*)
+				echo "Test FAILED! route-wan-stalled-body: $(echo "$wan_stalled" | tail -n1)" >&2
+				exit 1
+				;;
+			esac
+
+			# Declared Content-Length exceeding default 10 MiB limit returns 413 immediately.
+			st413=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+				-X POST -H "Content-Length: 20000000" -H "Expect:" \
+				"http://127.0.0.1:$route_port/echo-size" 2>/dev/null || true)
+			[ "$st413" = "413" ] || {
+				echo "Test FAILED! route-body-cap: expected 413, got '$st413'" >&2
+				exit 1
+			}
 		fi
 
 		# T8 (1.4): a head over MAX_REQUEST_HEAD must be refused with 431
@@ -1382,6 +1403,17 @@ if command -v curl >/dev/null 2>&1; then
 			echo "Test FAILED! proxied TLS /api/big expected 131072 bytes, got $big_tls_len" >&2
 			exit 1
 		}
+		if command -v python3 >/dev/null 2>&1; then
+			tls_post=$(python3 ./test-split.py --slow-body-tls "$edge_ssl_port" \
+				/api/bin-len 300000 0.06 0.06 5 2>&1)
+			case "$tls_post" in
+			*"declared=300000 nuls=300"*) ;;
+			*)
+				echo "Test FAILED! proxied TLS slow binary POST: $(echo "$tls_post" | tail -n1)" >&2
+				exit 1
+				;;
+			esac
+		fi
 	fi
 
 	echo "PASS loopback (-l), OPTIONS, deny (-D), and reverse-proxy (-P) HTTP+TLS"

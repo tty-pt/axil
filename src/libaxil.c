@@ -414,7 +414,7 @@ int axil_write_remaining(socket_t fd)
 	        fd, d->remaining + d->remaining_off, d->remaining_len, 0);
 
 	if (ret < 0) {
-		if (errno == EAGAIN || errno == EINTR)
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 			return -1;
 
 		axil_close(fd);
@@ -678,58 +678,208 @@ void axil_upstream_descr_init(socket_t fd)
 	dio->write = axil_low_write;
 }
 
-/* Does the accumulated request contain a complete head, i.e. a blank line?
- * Returns the length of the buffer when it does, 0 when it does not. The method
- * is not inspected: a WebSocket frame or a tunnelled byte stream never reaches
- * this function, because descr_proc_reads() routes those descriptors by flag
- * first, and refusing to wait for the rest of an unrecognised method would
- * strand the connection (including axil_cmd_drop() for "PRI * HTTP/2.0"). */
-static size_t head_complete(const unsigned char *buf, size_t len)
+/* Return the byte offset immediately past the request head terminator
+ * (\r\n\r\n or \n\n), or 0 when the head is not complete yet. The method
+ * is not inspected for head completion so unknown methods still reach
+ * cmd_proc() instead of stranding the connection. */
+static size_t head_end_offset(const unsigned char *buf, size_t len)
 {
 	size_t i;
 
 	if (len < 4)
 		return 0;
 
-	/* Both CRLFCRLF and LFLF are accepted, as before. */
 	for (i = 0; i < len; i++) {
 		if (buf[i] != '\n')
 			continue;
 		if (i + 1 < len && buf[i + 1] == '\n')
-			return len;
+			return i + 2;
 		if (i + 2 < len && buf[i + 1] == '\r' && buf[i + 2] == '\n')
-			return len;
+			return i + 3;
 	}
 	return 0;
 }
 
-/* Move a partially received head out of the shared input buffer and into the
- * descriptor so the next select() pass can resume from it. Returns 0 on
- * success. */
-static int stash_head(struct descr *d, const unsigned char *buf, size_t len)
+static int method_has_body(const unsigned char *buf, size_t head_end)
 {
-	unsigned char *tmp;
-	size_t want;
+	return (head_end >= 5 && memcmp(buf, "POST ", 5) == 0) ||
+	       (head_end >= 4 && memcmp(buf, "PUT ", 4) == 0) ||
+	       (head_end >= 7 && memcmp(buf, "DELETE ", 7) == 0);
+}
 
-	if (len > d->head_cap) {
-		/* Grow geometrically, like axil_rem_may_inc(): a client dribbling
-		 * a head in one-byte segments would otherwise realloc() on every
-		 * select() pass. Clamp to MAX_REQUEST_HEAD so the doubling
-		 * cannot overshoot the per-descriptor bound. */
-		want = d->head_cap ? d->head_cap * 2 : len;
-		if (want < len)
-			want = len;
-		if (want > MAX_REQUEST_HEAD)
-			want = MAX_REQUEST_HEAD;
-		tmp = realloc(d->head, want);
-		if (!tmp)
+/* Parse Content-Length from [0, head_end) for methods that carry a body.
+ * Returns 0 on success (writing *out_clen, 0 if absent), or -1 on malformed,
+ * overflowing, or conflicting duplicate Content-Length headers. */
+static int parse_req_content_length(const unsigned char *buf, size_t head_end,
+                                    size_t *out_clen)
+{
+	static const char hdr[] = "content-length:";
+	size_t pos = 0;
+	int seen = 0;
+	size_t seen_val = 0;
+
+	*out_clen = 0;
+	if (!method_has_body(buf, head_end))
+		return 0;
+
+	/* Skip request line. */
+	while (pos < head_end && buf[pos] != '\n')
+		pos++;
+	if (pos >= head_end)
+		return 0;
+	pos++;
+
+	while (pos < head_end) {
+		size_t line_start = pos;
+		while (pos < head_end && buf[pos] != '\n')
+			pos++;
+		size_t line_end = pos;
+		if (pos < head_end)
+			pos++;
+		if (line_end > line_start && buf[line_end - 1] == '\r')
+			line_end--;
+		if (line_end == line_start)
+			break;
+
+		if (line_end - line_start < sizeof(hdr) - 1)
+			continue;
+
+		int match = 1;
+		for (size_t k = 0; k < sizeof(hdr) - 1; k++) {
+			if ((char)tolower(buf[line_start + k]) != hdr[k]) {
+				match = 0;
+				break;
+			}
+		}
+		if (!match)
+			continue;
+
+		size_t p = line_start + sizeof(hdr) - 1;
+		while (p < line_end && (buf[p] == ' ' || buf[p] == '\t'))
+			p++;
+		size_t val = 0;
+		int digits = 0;
+		while (p < line_end && buf[p] >= '0' && buf[p] <= '9') {
+			size_t d = (size_t)(buf[p] - '0');
+			if (val > (SIZE_MAX - d) / 10)
+				return -1;
+			val = val * 10 + d;
+			digits = 1;
+			p++;
+		}
+		while (p < line_end && (buf[p] == ' ' || buf[p] == '\t'))
+			p++;
+		if (!digits || p != line_end)
 			return -1;
-		d->head = tmp;
-		d->head_cap = want;
+		if (seen && val != seen_val)
+			return -1;
+		seen = 1;
+		seen_val = val;
 	}
-	memcpy(d->head, buf, len);
-	d->head_len = len;
+
+	*out_clen = seen ? seen_val : 0;
 	return 0;
+}
+
+static int ensure_head_cap(struct descr *d, size_t need, int exact)
+{
+	if (need <= d->head_cap)
+		return 0;
+
+	size_t want;
+	if (exact) {
+		want = need;
+	} else {
+		want = d->head_cap ? d->head_cap * 2 : need;
+		if (want < need)
+			want = need;
+		if (want > MAX_REQUEST_HEAD + BUFSIZ)
+			want = MAX_REQUEST_HEAD + BUFSIZ;
+		if (want < need)
+			want = need;
+	}
+
+	unsigned char *tmp = realloc(d->head, want);
+	if (!tmp)
+		return -1;
+	d->head = tmp;
+	d->head_cap = want;
+	return 0;
+}
+
+static int ensure_input_cap(size_t need)
+{
+	if (need < input_size)
+		return 0;
+	size_t old_size = input_size;
+	size_t next = input_size ? input_size : FIRST_INPUT_SIZE;
+	while (next <= need) {
+		if (next > SIZE_MAX / 2) {
+			next = need + 1;
+			break;
+		}
+		next *= 2;
+	}
+	unsigned char *tmp = realloc(input, next);
+	if (!tmp) {
+		input_size = old_size;
+		return -1;
+	}
+	input = tmp;
+	input_size = next;
+	return 0;
+}
+
+static void axil_read_reset_staging(struct descr *d)
+{
+	d->head_len = 0;
+	d->req_head_end = 0;
+	d->req_want = 0;
+	if (d->head && d->head_cap > MAX_REQUEST_HEAD) {
+		free(d->head);
+		d->head = NULL;
+		d->head_cap = 0;
+	}
+}
+
+/* Check whether buf[0..len) contains a complete HTTP head and validate
+ * MAX_REQUEST_HEAD and Content-Length against max_body_size.
+ * Returns:
+ *   0 = head still incomplete
+ *   1 = head complete (d->req_head_end and d->req_want populated)
+ *  -1 = rejected (errno = EMSGSIZE for 431, or EFBIG for 413) */
+static int req_inspect_head(struct descr *d, const unsigned char *buf,
+                            size_t len)
+{
+	size_t he = head_end_offset(buf, len);
+	if (!he) {
+		if (len > MAX_REQUEST_HEAD) {
+			errno = EMSGSIZE;
+			return -1;
+		}
+		return 0;
+	}
+	if (he > MAX_REQUEST_HEAD) {
+		errno = EMSGSIZE;
+		return -1;
+	}
+
+	size_t clen = 0;
+	if (parse_req_content_length(buf, he, &clen) < 0) {
+		errno = EFBIG;
+		return -1;
+	}
+
+	size_t limit = axil_config.max_body_size ? axil_config.max_body_size
+	                                         : AXIL_DEFAULT_MAX_BODY_SIZE;
+	if (clen > limit || he > SIZE_MAX - clen) {
+		errno = EFBIG;
+		return -1;
+	}
+
+	d->req_head_end = he;
+	d->req_want = he + clen;
+	return 1;
 }
 
 inline static ssize_t axil_read(socket_t fd)
@@ -741,98 +891,179 @@ inline static ssize_t axil_read(socket_t fd)
 
 	input_len = 0;
 
-	/* Resume a head left over from an earlier select() pass. Dropped below
-	 * once a complete head has been assembled. */
-	if (d->head_len) {
-		if (d->head_len >= input_size) {
-			size_t old_size = input_size;
-			unsigned char *tmp;
+	/* Continuation path: resume an in-flight head or POST/PUT/DELETE body
+	 * directly inside d->head without copying back and forth on every
+	 * select() wakeup (O(N) for multi-RTT WAN or AF_UNIX uploads). */
+	if (d->head_len > 0) {
+		for (;;) {
+			if (d->req_head_end == 0) {
+				rd = dio->read(fd, buf, sizeof(buf), 0);
+				if (rd < 0) {
+					if (errno == EAGAIN || errno == EWOULDBLOCK) {
+						errno = EAGAIN;
+						return -1;
+					}
+					axil_read_reset_staging(d);
+					return -1;
+				}
+				if (rd == 0) {
+					axil_read_reset_staging(d);
+					return 0;
+				}
+				if (ensure_head_cap(d, d->head_len + (size_t)rd, 0) < 0) {
+					axil_read_reset_staging(d);
+					return -1;
+				}
+				memcpy(d->head + d->head_len, buf, (size_t)rd);
+				d->head_len += (size_t)rd;
 
-			input_size = d->head_len * 2 + 1;
-			tmp = realloc(input, input_size);
-			if (!tmp) {
-				input_size = old_size;
-				return -1;
+				int hrc = req_inspect_head(d, d->head, d->head_len);
+				if (hrc < 0) {
+					int saved = errno;
+					axil_read_reset_staging(d);
+					errno = saved;
+					return -1;
+				}
+				if (hrc == 0)
+					continue;
+				if (d->head_len >= d->req_want)
+					break;
+				if (ensure_head_cap(d, d->req_want, 1) < 0) {
+					axil_read_reset_staging(d);
+					return -1;
+				}
+			} else {
+				if (ensure_head_cap(d, d->req_want, 1) < 0) {
+					axil_read_reset_staging(d);
+					return -1;
+				}
+				size_t rem = d->req_want - d->head_len;
+				size_t chunk = rem > 65536 ? 65536 : rem;
+				rd = dio->read(fd, d->head + d->head_len, chunk, 0);
+				if (rd < 0) {
+					if (errno == EAGAIN || errno == EWOULDBLOCK) {
+						errno = EAGAIN;
+						return -1;
+					}
+					axil_read_reset_staging(d);
+					return -1;
+				}
+				if (rd == 0) {
+					axil_read_reset_staging(d);
+					return 0;
+				}
+				d->head_len += (size_t)rd;
+				if (d->head_len >= d->req_want)
+					break;
 			}
-			input = tmp;
+		}
+
+		if (ensure_input_cap(d->head_len) < 0) {
+			axil_read_reset_staging(d);
+			return -1;
 		}
 		memcpy(input, d->head, d->head_len);
 		input_len = d->head_len;
+		input[input_len] = '\0';
+		axil_read_reset_staging(d);
+		return input_len;
 	}
 
-	while (1) {
-		rd = dio->read(fd, buf, sizeof(buf), 0);
+	/* Fast path: assemble directly into `input` with zero per-descriptor
+	 * allocation when the entire request arrives without stalling. */
+	d->req_head_end = 0;
+	d->req_want = 0;
 
-		/* A WebSocket frame is already a whole message: ws_read() does its
-		 * own reassembly, so appending a second frame would corrupt the
-		 * request. A -1 means the frame is still incomplete and the
-		 * descriptor must stay open for the rest to arrive. */
-		if (d->flags & DF_WEBSOCKET) {
-			d->head_len = 0;
-			return rd;
-		}
+	for (;;) {
+		if (d->req_head_end == 0) {
+			rd = dio->read(fd, buf, sizeof(buf), 0);
 
-		if (rd < 0) {
-			if (errno != EAGAIN && errno != EWOULDBLOCK)
-				return -1;
-
-			if (input_len > MAX_REQUEST_HEAD) {
-				errno = EMSGSIZE;
-				return -1;
+			if (d->flags & DF_WEBSOCKET) {
+				axil_read_reset_staging(d);
+				return rd;
 			}
-			/* Out of data mid-head. Report EAGAIN so the event loop keeps
-			 * the descriptor and comes back when the rest arrives. */
-			if (input_len > 0 && stash_head(d, input, input_len) == 0)
+
+			if (rd < 0) {
+				if (errno != EAGAIN && errno != EWOULDBLOCK) {
+					axil_read_reset_staging(d);
+					return -1;
+				}
+				if (input_len > MAX_REQUEST_HEAD) {
+					axil_read_reset_staging(d);
+					errno = EMSGSIZE;
+					return -1;
+				}
+				if (input_len > 0) {
+					if (ensure_head_cap(d, input_len, 0) < 0) {
+						axil_read_reset_staging(d);
+						return -1;
+					}
+					memcpy(d->head, input, input_len);
+					d->head_len = input_len;
+				}
 				errno = EAGAIN;
-			return -1;
-		}
-		if (rd == 0) {
-			/* EOF. A head that never got its blank line is not a request
-			 * and must not be dispatched: cmd_new() walks to the
-			 * terminator looking for '\r', finds the NUL instead, and
-			 * points the body two bytes past it -- past anything a handler
-			 * can measure, since axil_handler_t takes a bare char *.
-			 * Returning 0 drops the buffer; descr_read()'s case 0 returns
-			 * -1 and the caller closes. */
-			d->head_len = 0;
-			if (input_len > 0 && head_complete(input, input_len))
-				return input_len;
-			return 0;
-		}
-
-		/* Bound the head before growing, not after: input_size doubles on
-		 * every overflowing read, so a client dribbling a head out without
-		 * a terminator would drive the shared buffer well past
-		 * MAX_REQUEST_HEAD before the 431 fired. */
-		if (input_len + (size_t)rd > MAX_REQUEST_HEAD) {
-			errno = EMSGSIZE;
-			return -1;
-		}
-
-		if (input_len + (size_t)rd >= input_size) {
-			size_t old_size = input_size;
-			unsigned char *tmp;
-
-			input_size *= 2;
-			input_size += (size_t)rd + 1;
-			tmp = realloc(input, input_size);
-			if (!tmp) {
-				input_size = old_size;
 				return -1;
 			}
-			input = tmp;
-		}
-		memcpy(input + input_len, buf, (size_t)rd);
-		input_len += (size_t)rd;
-		input[input_len] = '\0';
+			if (rd == 0) {
+				axil_read_reset_staging(d);
+				return 0;
+			}
 
-		/* Accepted sockets are non-blocking (descr_new), so return as soon
-		 * as the head is complete instead of sleeping in a poll loop for
-		 * data that may never come. A request that arrives in one segment
-		 * therefore costs exactly one read. */
-		if (head_complete(input, input_len)) {
-			d->head_len = 0;
-			return input_len;
+			if (ensure_input_cap(input_len + (size_t)rd) < 0) {
+				axil_read_reset_staging(d);
+				return -1;
+			}
+			memcpy(input + input_len, buf, (size_t)rd);
+			input_len += (size_t)rd;
+			input[input_len] = '\0';
+
+			int hrc = req_inspect_head(d, input, input_len);
+			if (hrc < 0) {
+				int saved = errno;
+				axil_read_reset_staging(d);
+				errno = saved;
+				return -1;
+			}
+			if (hrc == 0)
+				continue;
+			if (input_len >= d->req_want) {
+				d->req_head_end = 0;
+				d->req_want = 0;
+				return input_len;
+			}
+			if (ensure_input_cap(d->req_want) < 0) {
+				axil_read_reset_staging(d);
+				return -1;
+			}
+		} else {
+			size_t rem = d->req_want - input_len;
+			size_t chunk = rem > 65536 ? 65536 : rem;
+			rd = dio->read(fd, input + input_len, chunk, 0);
+			if (rd < 0) {
+				if (errno != EAGAIN && errno != EWOULDBLOCK) {
+					axil_read_reset_staging(d);
+					return -1;
+				}
+				if (ensure_head_cap(d, d->req_want, 1) < 0) {
+					axil_read_reset_staging(d);
+					return -1;
+				}
+				memcpy(d->head, input, input_len);
+				d->head_len = input_len;
+				errno = EAGAIN;
+				return -1;
+			}
+			if (rd == 0) {
+				axil_read_reset_staging(d);
+				return 0;
+			}
+			input_len += (size_t)rd;
+			input[input_len] = '\0';
+			if (input_len >= d->req_want) {
+				d->req_head_end = 0;
+				d->req_want = 0;
+				return input_len;
+			}
 		}
 	}
 }
@@ -1041,7 +1272,7 @@ static int descr_read(socket_t fd)
 	ret = axil_read(fd);
 	switch (ret) {
 	case -1:
-		if (errno == EAGAIN)
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
 			return 0;
 
 		/* axil_read() caps a partial head instead of stashing forever.
@@ -1057,6 +1288,16 @@ static int descr_read(socket_t fd)
 				return -1;
 
 			axil_respond_plain(fd, 431, "Request Header Fields Too Large");
+			return 0;
+		}
+
+		if (errno == EFBIG) {
+			if (d->flags & DF_WEBSOCKET)
+				return -1;
+
+			axil_header_set(fd, "Connection", "close");
+			d->flags |= DF_TO_CLOSE;
+			axil_respond_plain(fd, 413, "Payload Too Large");
 			return 0;
 		}
 

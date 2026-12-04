@@ -76,6 +76,7 @@ import base64
 import hashlib
 import os
 import socket
+import ssl
 import struct
 import sys
 import time
@@ -538,6 +539,41 @@ def slow_body(port, path, total, head_gap, gap, pieces):
     return 0
 
 
+def slow_body_tls(port, path, total, head_gap, gap, pieces):
+    # Binary payload with deterministic NUL bytes (every 1000th byte) sent over
+    # TLS across WAN-scale pauses to exercise async select() body staging +
+    # SSL_ERROR_WANT_READ handling + reverse-proxy forwarding.
+    body = bytearray(b"X" * total)
+    for idx in range(0, total, 1000):
+        body[idx] = 0
+    body = bytes(body)
+    head = (
+        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        f"Content-Length: {total}\r\nConnection: close\r\n\r\n"
+    ).encode()
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw_sock = socket.create_connection(("127.0.0.1", port), timeout=15)
+    raw_sock.settimeout(15)
+    sock = ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1")
+    try:
+        sock.sendall(head)
+        time.sleep(head_gap)
+        step = max(1, total // max(1, pieces))
+        for off in range(0, total, step):
+            sock.sendall(body[off:off + step])
+            if off + step < total:
+                time.sleep(gap)
+        out = _drain(sock)
+    finally:
+        sock.close()
+
+    sys.stdout.write(out.decode("utf-8", "replace"))
+    return 0
+
+
 def big_head(port, pad_lines):
     head = "GET /echo-header HTTP/1.1\r\nHost: 127.0.0.1\r\n"
     for i in range(pad_lines):
@@ -712,6 +748,15 @@ def main():
         gap = float(sys.argv[6]) if len(sys.argv) > 6 else 0.0005
         pieces = int(sys.argv[7]) if len(sys.argv) > 7 else 4
         return slow_body(port, path, total, head_gap, gap, pieces)
+
+    if len(sys.argv) > 1 and sys.argv[1] == "--slow-body-tls":
+        port = int(sys.argv[2])
+        path = sys.argv[3] if len(sys.argv) > 3 else "/api/bin-len"
+        total = int(sys.argv[4]) if len(sys.argv) > 4 else 300000
+        head_gap = float(sys.argv[5]) if len(sys.argv) > 5 else 0.06
+        gap = float(sys.argv[6]) if len(sys.argv) > 6 else 0.06
+        pieces = int(sys.argv[7]) if len(sys.argv) > 7 else 5
+        return slow_body_tls(port, path, total, head_gap, gap, pieces)
 
     port = int(sys.argv[1])
     method = sys.argv[2]
