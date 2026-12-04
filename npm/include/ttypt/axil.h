@@ -296,6 +296,11 @@ extern void axil_flush(socket_t fd, int argc, char *argv[]) WEAK; /* will run af
 extern char *axil_auth_check(socket_t fd) WEAK;
 /* TODO DESCRIBE */
 extern void axil_fd_tick(socket_t fd) WEAK;
+/** Runtime callback setters for embedded libaxil.so consumers (take precedence over weak hooks). */
+typedef void (*axil_fd_tick_fn)(socket_t fd);
+typedef void (*axil_update_fn)(unsigned long long dt);
+void axil_set_fd_tick(axil_fd_tick_fn fn);
+void axil_set_update(axil_update_fn fn);
 extern int axil_parse(
     socket_t fd,
     unsigned char * input,
